@@ -1,0 +1,73 @@
+groups:
+  - name: marketplace
+    rules:
+      - alert: MarketplaceTargetDown
+        expr: up{job="marketplace"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Marketplace monitoring target is unreachable
+      - alert: MarketplaceDependencyDown
+        expr: marketplace_dependency_ready{job="marketplace"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.dependency }} readiness probe is failing"
+      - alert: MarketplaceHighErrorRate
+        expr: (sum(rate(marketplace_http_requests_total{job="marketplace",status=~"5.."}[5m])) / clamp_min(sum(rate(marketplace_http_requests_total{job="marketplace"}[5m])), 0.001)) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: API 5xx ratio is above 5 percent
+      - alert: MarketplaceHighLatency
+        expr: histogram_quantile(0.95, sum by (le, route) (rate(marketplace_http_request_duration_seconds_bucket{job="marketplace",route!="other"}[5m]))) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.route }} p95 latency is above 500 ms"
+      - alert: MarketplaceExpiryWorkerStale
+        expr: (time() - marketplace_worker_last_success_timestamp_seconds{job="marketplace"} > 60) and on(job, instance) (marketplace_worker_enabled{job="marketplace"} == 1)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Reservation worker has not finished a healthy scan for over a minute
+      - alert: MarketplaceOverdueReservations
+        expr: marketplace_expiry_oldest_overdue_seconds{job="marketplace"} > 30
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Oldest observed expired hold has been overdue for over 30 seconds
+      - alert: MarketplaceRateLimiterUnavailable
+        expr: sum(rate(marketplace_rate_limit_decisions_total{job="marketplace",decision="unavailable"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Mutating requests are being rejected due to unavailable Redis rate limiting
+      - alert: MarketplaceAbuseThrottling
+        expr: sum by (route) (rate(marketplace_rate_limit_decisions_total{job="marketplace",decision="rejected"}[5m])) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.route }} has sustained rate limiting"
+      - alert: MarketplacePendingPaymentStale
+        expr: marketplace_payment_oldest_pending_seconds{job="marketplace"} > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: A payment intent has been pending for over five minutes
+      - alert: MarketplaceDatabasePoolQueued
+        expr: marketplace_postgres_pool_connections{job="marketplace",state="waiting"} > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Requests are waiting for PostgreSQL pool connections

@@ -1,0 +1,115 @@
+# Local development only. Production: use managed PG/Redis, TLS, and injected secrets.
+x-app-env: &app-env
+  DATABASE_URL: postgresql://marketplace_app:dev-only-marketplace-app-password@postgres:5432/marketplace
+  JWT_SECRET: dev-only-replace-with-random-session-secret-32bytes
+  JWT_ISSUER: marketplace-dev
+  JWT_AUDIENCE: marketplace-api
+  REDIS_URL: redis://:dev-only-marketplace-redis-password@redis:6379
+  OPS_HOST: 0.0.0.0
+  OPS_PORT: 3001
+  RATE_LIMIT_PREFIX: marketplace:rl:v1
+  RATE_LIMIT_WINDOW_MS: 60000
+  RESERVE_USER_LIMIT: 30
+  RESERVE_TENANT_LIMIT: 3000
+  CHECKOUT_USER_LIMIT: 60
+  CHECKOUT_TENANT_LIMIT: 6000
+  APP_ENV: development
+  PAYMENT_MODE: simulate
+  EXPIRY_POLL_MS: 1000
+
+x-admin-env: &admin-env
+  ADMIN_DATABASE_URL: postgresql://marketplace_admin:dev-only-marketplace-admin-password@postgres:5432/marketplace
+  APP_DB_PASSWORD: dev-only-marketplace-app-password
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: marketplace_admin
+      POSTGRES_PASSWORD: dev-only-marketplace-admin-password
+      POSTGRES_DB: marketplace
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U marketplace_admin -d marketplace"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    # Not published to the host. API and migration run on the private network.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "dev-only-marketplace-redis-password", "--maxmemory-policy", "noeviction"]
+    environment:
+      REDISCLI_AUTH: dev-only-marketplace-redis-password
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    # Also not published; rate-limit counters are shared by all API replicas.
+  migrate:
+    build: .
+    command: ["node", "scripts/migrate.cjs"]
+    environment:
+      <<: *admin-env
+      SEED_DEMO: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+  api:
+    build: .
+    environment: *app-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3001:3001"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health/ready',{signal:AbortSignal.timeout(2500)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      start_period: 10s
+      retries: 5
+    init: true
+    restart: unless-stopped
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: build
+    command: ["npm", "run", "test:integration"]
+    environment:
+      <<: [*app-env, *admin-env]
+      EXPIRY_POLL_MS: 200
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    init: true
+  prometheus:
+    profiles: ["monitoring"]
+    image: prom/prometheus:v3.5.0
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      api:
+        condition: service_started
+volumes:
+  postgres-data:
+  redis-data:
+  prometheus-data:
